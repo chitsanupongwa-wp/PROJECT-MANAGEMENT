@@ -35,9 +35,9 @@ function doGet() {
 }
 
 /* ---------- JSON API (for the Vercel front end) ---------- */
-var API_VERSION = '2026-11-14c';
+var API_VERSION = '2026-12-06c';
 function version() { return API_VERSION; }
-var API_ = { version: 1, bootstrap: 1, setupAdmin: 1, login: 1, signup: 1, logout: 1, ping: 1, getState: 1, saveProject: 1, deleteProject: 1, saveTeam: 1, removeTeamMember: 1, adminCreateUser: 1, approveRequest: 1, rejectRequest: 1, setUserTitle: 1, setUserAccess: 1, resetPassword: 1, changeMyPassword: 1, deleteUser: 1, updateMyProfile: 1 };
+var API_ = { version: 1, bootstrap: 1, setupAdmin: 1, login: 1, signup: 1, logout: 1, ping: 1, getState: 1, saveProject: 1, deleteProject: 1, saveTeam: 1, removeTeamMember: 1, adminCreateUser: 1, approveRequest: 1, rejectRequest: 1, setUserTitle: 1, setUserAccess: 1, resetPassword: 1, changeMyPassword: 1, deleteUser: 1, updateMyProfile: 1, getHub: 1, saveHub: 1 };
 function doPost(e) {
   var out;
   try {
@@ -259,6 +259,49 @@ function state_(user) {
   };
 }
 function getState(token) { return state_(me_(token)); }
+
+
+/* ---------- App Hub (launcher page) ---------- */
+function hubSheet_() {
+  var ss = db_(), s = ss.getSheetByName('Hub');
+  if (!s) { s = ss.insertSheet('Hub'); }
+  return s;
+}
+function hubImg_(v, max) {
+  v = String(v || '');
+  return /^data:image\/(png|jpeg|webp|gif);base64,[A-Za-z0-9+\/=]+$/.test(v) && v.length <= max ? v : '';
+}
+function getHub(token) {
+  me_(token);
+  var s = hubSheet_(), n = s.getLastRow();
+  if (!n) return null;
+  var v = s.getRange(1, 1, n, 1).getValues().map(function (r) { var x = String(r[0] || ''); return x.charAt(0) === '~' ? x.slice(1) : x; }).join('');
+  if (!v) return null;
+  try { return JSON.parse(v); } catch (e) { return null; }
+}
+function saveHub(token, o) {
+  var u = me_(token); adminOnly_(u); o = o || {};
+  var str = function (x, n) { return String(x == null ? '' : x).trim().slice(0, n); };
+  var cats = (Array.isArray(o.cats) ? o.cats : []).map(function (c) { return str(c, 40); }).filter(String).slice(0, 40);
+  var apps = (Array.isArray(o.apps) ? o.apps : []).slice(0, 100).map(function (a) {
+    var url = str(a.url, 500); if (url && !/^https?:\/\//i.test(url)) url = 'https://' + url;
+    return { id: str(a.id, 24) || Utilities.getUuid().slice(0, 8), name: str(a.name, 60), url: url, cat: str(a.cat, 40),
+      color: /^#[0-9a-f]{6}$/i.test(a.color || '') ? a.color : '', desc: str(a.desc, 120), icon: hubImg_(a.icon, 40000) };
+  }).filter(function (a) { return a.name; });
+  var data = { title: str(o.title, 40) || 'App Hub', subtitle: str(o.subtitle, 80), logo: hubImg_(o.logo, 40000),
+    cats: cats, apps: apps, updated: new Date().toISOString(), by: u.name || u.u };
+  var json = JSON.stringify(data), CH = 40000, parts = [];
+  for (var i = 0; i < json.length; i += CH) parts.push(['~' + json.slice(i, i + CH)]);
+  if (parts.length > 120) throw new Error('Too much data to save — use smaller logos');
+  var lock = LockService.getScriptLock(); lock.waitLock(10000);
+  try {
+    var s = hubSheet_(), old = s.getLastRow();
+    if (s.getMaxRows() < parts.length) s.insertRowsAfter(s.getMaxRows(), parts.length - s.getMaxRows());
+    s.getRange(1, 1, parts.length, 1).setNumberFormat('@').setValues(parts);
+    if (old > parts.length) { var blank = []; for (var k = parts.length; k < old; k++) blank.push(['']); s.getRange(parts.length + 1, 1, blank.length, 1).setValues(blank); }
+  } finally { lock.releaseLock(); }
+  return data;
+}
 
 /* ---------- saving ---------- */
 function saveProject(token, p, loadedAt) {
