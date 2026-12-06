@@ -5,12 +5,14 @@
  */
 
 var TZ = 'Asia/Bangkok';
-var SESSION_SECONDS = 21600; // 6 hours, renewed on every call
+var SESSION_SECONDS = 21600; // 6 hours idle, renewed on every call
+var SESSION_MAX_MS = 24 * 3600 * 1000; // hard limit: sign in again after 24 h
+function revokeSessions_(userId) { PropertiesService.getScriptProperties().setProperty('ep_' + userId, String(Date.now())); }
 
 var T = {
   Users:    ['id','u','name','title','role','status','salt','hash','createdAt','lastLogin','photo'],
   Requests: ['id','u','name','title','salt','hash','at'],
-  Projects: ['id','name','client','scope','start','finish','status','note','order','createdAt','links','weekly','photo'],
+  Projects: ['id','name','client','scope','start','finish','status','note','order','createdAt','links','weekly','photo','finance','pr'],
   Access:   ['projectId','userId'],
   Team:     ['name','role'],
   Tasks:    ['id','projectId','title','owner','due','priority','status','progress','done','doneAt','by','createdAt','note','checklist','comments'],
@@ -21,7 +23,7 @@ var T = {
   Logins:   ['id','userId','u','name','at','type']
 };
 var KIDS = { tasks: 'Tasks', issues: 'Issues', risks: 'Risks', reports: 'Reports', meetings: 'Meetings' };
-var JSONF = { checklist: 1, comments: 1, history: 1, snap: 1, actions: 1, links: 1, weekly: 1 };
+var JSONF = { checklist: 1, comments: 1, history: 1, snap: 1, actions: 1, links: 1, weekly: 1, finance: 1, pr: 1 };
 var NUMF = { progress: 1, L: 1, I: 1, rev: 1, order: 1 };
 var BOOLF = { done: 1 };
 
@@ -31,24 +33,38 @@ function doGet() {
   return HtmlService.createHtmlOutputFromFile('Index')
     .setTitle('Project To-Do Dashboard')
     .addMetaTag('viewport', 'width=device-width, initial-scale=1')
-    .setXFrameOptionsMode(HtmlService.XFrameOptionsMode.ALLOWALL);
+    .setXFrameOptionsMode(HtmlService.XFrameOptionsMode.DEFAULT);
 }
 
 /* ---------- JSON API (for the Vercel front end) ---------- */
-var API_VERSION = '2026-12-06d';
+var API_VERSION = '2026-12-06i';
 function version() { return API_VERSION; }
-var API_ = { version: 1, bootstrap: 1, setupAdmin: 1, login: 1, signup: 1, logout: 1, ping: 1, getState: 1, saveProject: 1, deleteProject: 1, saveTeam: 1, removeTeamMember: 1, adminCreateUser: 1, approveRequest: 1, rejectRequest: 1, setUserTitle: 1, setUserAccess: 1, resetPassword: 1, changeMyPassword: 1, deleteUser: 1, updateMyProfile: 1, getHub: 1, saveHub: 1 };
+var API_ = { version: 1, bootstrap: 1, setupAdmin: 1, login: 1, signup: 1, logout: 1, ping: 1, getState: 1, saveProject: 1, deleteProject: 1, saveTeam: 1, removeTeamMember: 1, adminCreateUser: 1, approveRequest: 1, rejectRequest: 1, setUserTitle: 1, setUserAccess: 1, resetPassword: 1, changeMyPassword: 1, deleteUser: 1, updateMyProfile: 1, getHub: 1, saveHub: 1, listFiles: 1, uploadFile: 1, deleteFile: 1, setShareMode: 1, shareTeam: 1, unshareTeam: 1 };
 function doPost(e) {
   var out;
   try {
+    var body = (e && e.postData && e.postData.contents) || '{}';
+    if (body.length > 22000000) throw new Error('Request too large');
     ensureSheets_();
-    var req = JSON.parse(e.postData.contents || '{}');
-    if (!API_[req.fn]) throw new Error('Unknown function');
-    out = { ok: true, data: this[req.fn].apply(null, req.args || []) };
-  } catch (err) { out = { ok: false, error: String(err && err.message || err) }; }
+    var req = JSON.parse(body);
+    if (typeof req.fn !== 'string' || !Object.prototype.hasOwnProperty.call(API_, req.fn)) throw new Error('Unknown function');
+    var args = Array.isArray(req.args) ? req.args : [];
+    rateLimit_(req.fn, args[0]);
+    out = { ok: true, data: this[req.fn].apply(null, args) };
+  } catch (err) { out = { ok: false, error: safeErr_(err) }; }
   return ContentService.createTextOutput(JSON.stringify(out)).setMimeType(ContentService.MimeType.JSON);
 }
 
+function rateLimit_(fn, tok) {
+  var c = CacheService.getScriptCache(), key = 'rl_' + (typeof tok === 'string' && tok.length < 100 && fn !== 'login' ? tok : 'anon_' + fn);
+  var n = Number(c.get(key) || 0) + 1; c.put(key, String(n), 60);
+  if (n > (key.indexOf('rl_anon_') === 0 ? 40 : 240)) throw new Error('Too many requests — please wait a minute');
+}
+function safeErr_(err) {
+  var m = String(err && err.message || err || 'Error');
+  if (/Exception|TypeError|ReferenceError|at |line \d|script\.google|\.gs/i.test(m) && !/SESSION_EXPIRED/.test(m)) { console.error(m); return 'Server error — please try again'; }
+  return m.slice(0, 300);
+}
 /* works both as a Sheet-bound script and as a standalone project */
 var DB_CACHE_;
 function db_() {
@@ -85,12 +101,14 @@ function dec_(k, v) {
   if (JSONF[k]) { try { return v === '' ? (k === 'snap' ? null : []) : JSON.parse(v); } catch (e) { return k === 'snap' ? null : []; } }
   if (NUMF[k]) return v === '' ? 0 : Number(v);
   if (BOOLF[k]) return v === true || String(v).toLowerCase() === 'true';
-  return v === null || v === undefined ? '' : String(v);
+  v = v === null || v === undefined ? '' : String(v);
+  return /^'[=+\-@\t\r]/.test(v) ? v.slice(1) : v;
 }
 function enc_(k, v) {
   if (v === null || v === undefined) return '';
-  if (JSONF[k] || typeof v === 'object') return JSON.stringify(v);
-  return String(v);
+  var s = (JSONF[k] || typeof v === 'object') ? JSON.stringify(v) : String(v);
+  if (!NUMF[k] && /^[=+\-@\t\r]/.test(s)) s = "'" + s; // block spreadsheet formula injection
+  return s;
 }
 function read_(name) {
   var s = sheet_(name), f = T[name], n = s.getLastRow() - 1;
@@ -118,15 +136,35 @@ function now_() { return new Date().toISOString(); }
 function uid_() { return Utilities.getUuid().replace(/-/g, '').slice(0, 12); }
 
 /* ---------- passwords & sessions ---------- */
-function hash_(pw, salt) {
+function hashV1_(pw, salt) {
   var h = salt + '|' + pw;
   for (var i = 0; i < 300; i++) h = Utilities.base64Encode(Utilities.computeDigest(Utilities.DigestAlgorithm.SHA_256, h + salt, Utilities.Charset.UTF_8));
   return h;
 }
+/* v2: HMAC-SHA256, 2000 rounds, server-side pepper (stored in Script Properties) */
+function pepper_() {
+  var pr = PropertiesService.getScriptProperties(), k = pr.getProperty('PEPPER');
+  if (!k) { k = Utilities.getUuid() + Utilities.getUuid(); pr.setProperty('PEPPER', k); }
+  return k;
+}
+function hash_(pw, salt) {
+  var key = pepper_() + salt, h = Utilities.base64Encode(Utilities.computeHmacSha256Signature(String(pw), key));
+  for (var i = 0; i < 2000; i++) h = Utilities.base64Encode(Utilities.computeHmacSha256Signature(h + salt, key));
+  return 'v2$' + h;
+}
+function verifyPw_(pw, user) {
+  if (!user || !user.hash) return false;
+  var ok = String(user.hash).indexOf('v2$') === 0 ? hash_(pw, user.salt) === user.hash : hashV1_(pw, user.salt) === user.hash;
+  return ok;
+}
 function checkUsername_(u) {
   if (!/^[A-Za-z0-9._-]{3,30}$/.test(u || '')) throw new Error('Username must be 3–30 characters: letters, numbers, . _ -');
 }
-function checkPw_(pw) { if (!pw || String(pw).length < 6) throw new Error('Password must be at least 6 characters'); }
+function checkPw_(pw) {
+  pw = String(pw || '');
+  if (pw.length < 8 || pw.length > 128 || !/[A-Za-z]/.test(pw) || !/[0-9]/.test(pw))
+    throw new Error('Password must be 8+ characters with letters and numbers / รหัสผ่านต้องมี 8 ตัวขึ้นไป มีทั้งตัวอักษรและตัวเลข');
+}
 function taken_(u) {
   u = String(u).toLowerCase();
   return read_('Users').some(function (x) { return x.u.toLowerCase() === u; }) ||
@@ -134,15 +172,20 @@ function taken_(u) {
 }
 function newSession_(user) {
   var t = Utilities.getUuid() + Utilities.getUuid();
-  CacheService.getScriptCache().put('tok_' + t, user.id, SESSION_SECONDS);
+  CacheService.getScriptCache().put('tok_' + t, user.id + '|' + Date.now(), SESSION_SECONDS);
   return t;
 }
 function me_(token) {
-  var c = CacheService.getScriptCache(), id = token && c.get('tok_' + token);
-  if (!id) throw new Error('SESSION_EXPIRED');
+  if (typeof token !== 'string' || token.length > 100) throw new Error('SESSION_EXPIRED');
+  var c = CacheService.getScriptCache(), v = c.get('tok_' + token);
+  if (!v) throw new Error('SESSION_EXPIRED');
+  var id = v.split('|')[0], born = Number(v.split('|')[1] || 0);
+  if (born && Date.now() - born > SESSION_MAX_MS) { c.remove('tok_' + token); throw new Error('SESSION_EXPIRED'); }
+  var ep = Number(PropertiesService.getScriptProperties().getProperty('ep_' + id) || 0);
+  if (ep && (!born || born < ep)) { c.remove('tok_' + token); throw new Error('SESSION_EXPIRED'); }
   var u = read_('Users').filter(function (x) { return x.id === id && x.status !== 'inactive'; })[0];
   if (!u) throw new Error('SESSION_EXPIRED');
-  c.put('tok_' + token, id, SESSION_SECONDS);
+  c.put('tok_' + token, v, SESSION_SECONDS);
   return u;
 }
 function adminOnly_(u) { if (u.role !== 'admin') throw new Error('Only the Project Manager can do this'); }
@@ -166,17 +209,21 @@ function setupAdmin(u, name, pw) {
 
 function login(u, pw) {
   var c = CacheService.getScriptCache(), k = 'fail_' + String(u).toLowerCase(), f = Number(c.get(k) || 0);
-  if (f >= 8) throw new Error('Too many attempts — try again in 15 minutes');
+  if (typeof u !== 'string' || typeof pw !== 'string' || u.length > 60 || pw.length > 200) throw new Error('Incorrect username or password');
+  var g = Number(c.get('fail_all') || 0);
+  if (f >= 8 || g >= 60) throw new Error('Too many attempts — try again in 15 minutes');
   var users = read_('Users');
   var user = users.filter(function (x) { return x.u.toLowerCase() === String(u).trim().toLowerCase(); })[0];
-  if (!user || user.status === 'inactive' || hash_(pw, user.salt) !== user.hash) {
+  if (!user || user.status === 'inactive' || !verifyPw_(pw, user)) {
+    c.put('fail_all', String(g + 1), 900);
+    if (user) { try { lock_(function () { logLogin_(user, 'fail'); }); } catch (e) {} }
     if (!user && read_('Requests').some(function (x) { return x.u.toLowerCase() === String(u).trim().toLowerCase(); }))
       throw new Error('This account is waiting for approval');
     c.put(k, String(f + 1), 900);
     throw new Error('Incorrect username or password');
   }
   c.remove(k);
-  lock_(function () { var all = read_('Users'); all.forEach(function (x) { if (x.id === user.id) x.lastLogin = now_(); }); write_('Users', all); logLogin_(user, 'in'); });
+  lock_(function () { var all = read_('Users'); all.forEach(function (x) { if (x.id === user.id) { x.lastLogin = now_(); if (String(x.hash).indexOf('v2$') !== 0) { x.salt = uid_() + uid_(); x.hash = hash_(pw, x.salt); } } }); write_('Users', all); logLogin_(user, 'in'); });
   user.lastLogin = now_();
   return { token: newSession_(user), state: state_(user) };
 }
@@ -233,6 +280,7 @@ function visibleIds_(user) {
 function project_(p, kids, access, users) {
   var o = JSON.parse(JSON.stringify(p));
   Object.keys(KIDS).forEach(function (k) { o[k] = kids[k].filter(function (x) { return x.projectId === p.id; }).map(function (x) { var y = JSON.parse(JSON.stringify(x)); delete y.projectId; return y; }); });
+  if (!access || Array.isArray(o.finance)) delete o.finance; // financial data: Project Manager only
   if (access) {
     var byId = {}; users.forEach(function (u) { byId[u.id] = u; });
     o.access = access.filter(function (a) { return a.projectId === p.id && byId[a.userId]; }).map(function (a) { return byId[a.userId].u; });
@@ -303,6 +351,129 @@ function saveHub(token, o) {
   return data;
 }
 
+/* ---------- financial: progress payments (Owner / Subcontract) ---------- */
+function finance_(f) {
+  f = f && typeof f === 'object' ? f : {};
+  var num = function (v, mx) { v = Number(v); return isFinite(v) ? Math.max(0, Math.min(mx || 1e13, Math.round(v * 100) / 100)) : 0; };
+  var str = function (v, n) { return String(v == null ? '' : v).slice(0, n); };
+  var dt = function (v) { v = String(v || ''); return /^\d{4}-\d{2}-\d{2}$/.test(v) ? v : ''; };
+  var ST = { Draft: 1, Submitted: 1, Certified: 1, Paid: 1, Rejected: 1 };
+  var claims = function (a) { return (Array.isArray(a) ? a : []).slice(0, 120).map(function (c) { c = c || {};
+    return { id: str(c.id, 24) || uid_(), no: str(c.no, 20), date: dt(c.date), work: num(c.work), status: ST[c.status] ? c.status : 'Draft',
+      certified: num(c.certified), paid: num(c.paid), paidDate: dt(c.paidDate), doc: link(c.doc), file: str(c.file, 120), note: str(c.note, 300) }; }); };
+  var link = function (v) { v = String(v || ''); return /^https:\/\/[^\s"<>]+$/i.test(v) ? v.slice(0, 1000) : ''; };
+  var terms = function (o) { o = o || {}; return { drive: link(o.drive), contract: num(o.contract), advancePct: num(o.advancePct, 100), retentionPct: num(o.retentionPct, 100), vatPct: num(o.vatPct == null ? 7 : o.vatPct, 100), whtPct: num(o.whtPct, 100) }; };
+  var own = f.owner || {}, out = { owner: Object.assign(terms(own), { name: str(own.name, 120), claims: claims(own.claims) }), subs: [] };
+  out.subs = (Array.isArray(f.subs) ? f.subs : []).slice(0, 60).map(function (x) { x = x || {};
+    return Object.assign(terms(x), { id: str(x.id, 24) || uid_(), name: str(x.name, 120), trade: str(x.trade, 80), claims: claims(x.claims) }); });
+  return out;
+}
+
+/* ---------- PR: purchase requests with delivery tracking ---------- */
+function pr_(a, user) {
+  var str = function (v, n) { return String(v == null ? '' : v).slice(0, n); };
+  var num = function (v) { v = Number(v); return isFinite(v) ? Math.max(0, Math.min(1e13, Math.round(v * 100) / 100)) : 0; };
+  var dt = function (v) { v = String(v || ''); return /^\d{4}-\d{2}-\d{2}$/.test(v) ? v : ''; };
+  var link = function (v) { v = String(v || ''); return /^https:\/\/[^\s"<>]+$/i.test(v) ? v.slice(0, 1000) : ''; };
+  var ST = { Draft: 1, Requested: 1, Approved: 1, Ordered: 1, Partial: 1, Delivered: 1, Cancelled: 1 };
+  return (Array.isArray(a) ? a : []).slice(-300).map(function (x) { x = x || {};
+    return { id: str(x.id, 24) || uid_(), no: str(x.no, 30), date: dt(x.date), item: str(x.item, 200), spec: str(x.spec, 300), qty: num(x.qty), unit: str(x.unit, 20),
+      supplier: str(x.supplier, 120), need: dt(x.need), eta: dt(x.eta), recv: dt(x.recv), status: ST[x.status] ? x.status : 'Requested', po: str(x.po, 40), amount: num(x.amount),
+      doc: link(x.doc), note: str(x.note, 300), by: str(x.by, 60) || (user.name || user.u), createdAt: str(x.createdAt, 30) || now_() };
+  }).filter(function (x) { return x.item; });
+}
+
+/* ---------- Files: automatic Google Drive storage & sharing ----------
+ * PJM Files/<project>/<category>/<file>. Run SETUP_DRIVE once from the editor to grant Drive access. */
+var DCATS = ['Contract', 'PR', 'Shop Drawing', 'Material Approval', 'Report', 'Photo', 'Payment', 'Other'];
+var MAX_UPLOAD = 15 * 1024 * 1024;
+function driveRoot_() {
+  var pr = PropertiesService.getScriptProperties(), id = pr.getProperty('DRIVE_ROOT');
+  if (id) { try { var f0 = DriveApp.getFolderById(id); if (!f0.isTrashed()) return f0; } catch (e) {} }
+  var f = DriveApp.createFolder('PJM Files'); pr.setProperty('DRIVE_ROOT', f.getId()); return f;
+}
+function projFolder_(p) {
+  var pr = PropertiesService.getScriptProperties(), k = 'DF_' + p.id, id = pr.getProperty(k);
+  if (id) { try { var f0 = DriveApp.getFolderById(id); if (!f0.isTrashed()) return f0; } catch (e) {} }
+  var f = driveRoot_().createFolder(String(p.name || p.id).replace(/[\\\/:*?"<>|]/g, ' ').slice(0, 100));
+  pr.setProperty(k, f.getId()); return f;
+}
+function catFolder_(pf, cat) { var it = pf.getFoldersByName(cat); return it.hasNext() ? it.next() : pf.createFolder(cat); }
+function projAccess_(user, pid) {
+  var p = read_('Projects').filter(function (x) { return x.id === pid; })[0];
+  if (!p) throw new Error('Project not found');
+  if (user.role !== 'admin' && visibleIds_(user).indexOf(pid) < 0) throw new Error('You do not have access to this project');
+  return p;
+}
+function shareMode_(pid) { return PropertiesService.getScriptProperties().getProperty('DS_' + pid) || 'private'; }
+function applyShare_(f, mode) {
+  try { if (mode === 'link') f.setSharing(DriveApp.Access.ANYONE_WITH_LINK, DriveApp.Permission.VIEW); else f.setSharing(DriveApp.Access.PRIVATE, DriveApp.Permission.NONE); } catch (e) {}
+}
+function fileOut_(f, cat) {
+  return { id: f.getId(), name: f.getName(), url: f.getUrl(), size: f.getSize(), mime: f.getMimeType(), at: f.getLastUpdated().toISOString(), cat: cat, by: String(f.getDescription() || '').replace(/^Uploaded by /, '').replace(/ via PJM.*$/, '') };
+}
+function inProject_(f, pf) {
+  var ps = f.getParents();
+  while (ps.hasNext()) { var a = ps.next(); if (a.getId() === pf.getId()) return true; var gp = a.getParents(); while (gp.hasNext()) if (gp.next().getId() === pf.getId()) return true; }
+  return false;
+}
+function listFiles(token, pid) {
+  var user = me_(token), p = projAccess_(user, pid), pf = projFolder_(p), out = [];
+  var fl = pf.getFiles(); while (fl.hasNext() && out.length < 500) out.push(fileOut_(fl.next(), 'Other'));
+  var fo = pf.getFolders();
+  while (fo.hasNext()) { var c = fo.next(), cn = c.getName(), it = c.getFiles(); while (it.hasNext() && out.length < 500) out.push(fileOut_(it.next(), cn)); }
+  out.sort(function (a, b) { return b.at.localeCompare(a.at); });
+  var res = { folderUrl: pf.getUrl(), mode: shareMode_(pid), files: out, cats: DCATS };
+  if (user.role === 'admin') {
+    res.editors = pf.getEditors().map(function (u) { return u.getEmail(); });
+    res.viewers = pf.getViewers().map(function (u) { return u.getEmail(); }).filter(function (e) { return res.editors.indexOf(e) < 0; });
+  }
+  return res;
+}
+function uploadFile(token, pid, cat, name, mime, b64) {
+  var user = me_(token), p = projAccess_(user, pid);
+  cat = DCATS.indexOf(cat) >= 0 ? cat : 'Other';
+  name = String(name || 'file').replace(/[\\\/:*?"<>|\u0000-\u001f]/g, '_').slice(0, 150) || 'file';
+  if (typeof b64 !== 'string' || !/^[A-Za-z0-9+\/=]+$/.test(b64)) throw new Error('Invalid file data');
+  var bytes = Utilities.base64Decode(b64);
+  if (bytes.length > MAX_UPLOAD) throw new Error('File is larger than 15 MB');
+  if (/\.(exe|bat|cmd|com|scr|js|vbs|ps1|msi|jar)$/i.test(name)) throw new Error('This file type is not allowed');
+  var f = catFolder_(projFolder_(p), cat).createFile(Utilities.newBlob(bytes, String(mime || 'application/octet-stream').slice(0, 100), name));
+  f.setDescription('Uploaded by ' + (user.name || user.u) + ' via PJM');
+  applyShare_(f, shareMode_(pid));
+  return fileOut_(f, cat);
+}
+function deleteFile(token, pid, fileId) {
+  var user = me_(token), p = projAccess_(user, pid), f = DriveApp.getFileById(String(fileId));
+  if (!inProject_(f, projFolder_(p))) throw new Error('File is not in this project');
+  if (user.role !== 'admin' && String(f.getDescription()).indexOf('Uploaded by ' + (user.name || user.u) + ' ') !== 0) throw new Error('Only the Project Manager or the uploader can delete this file');
+  f.setTrashed(true); return true;
+}
+function setShareMode(token, pid, mode) {
+  var user = me_(token); adminOnly_(user); var p = projAccess_(user, pid);
+  mode = mode === 'link' ? 'link' : 'private';
+  PropertiesService.getScriptProperties().setProperty('DS_' + pid, mode);
+  var pf = projFolder_(p); applyShare_(pf, mode);
+  var n = 0, fo = pf.getFolders(), each = function (it) { while (it.hasNext() && n < 400) { applyShare_(it.next(), mode); n++; } };
+  each(pf.getFiles()); while (fo.hasNext()) { var c = fo.next(); applyShare_(c, mode); each(c.getFiles()); }
+  return listFiles(token, pid);
+}
+function shareTeam(token, pid, emails, role) {
+  var user = me_(token); adminOnly_(user); var pf = projFolder_(projAccess_(user, pid));
+  (Array.isArray(emails) ? emails : []).slice(0, 50).forEach(function (e) {
+    e = String(e || '').trim().toLowerCase(); if (!/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(e)) return;
+    if (role === 'edit') pf.addEditor(e); else pf.addViewer(e);
+  });
+  return listFiles(token, pid);
+}
+function unshareTeam(token, pid, email) {
+  var user = me_(token); adminOnly_(user); var pf = projFolder_(projAccess_(user, pid));
+  email = String(email || '').trim(); try { pf.removeEditor(email); } catch (e) {} try { pf.removeViewer(email); } catch (e) {}
+  return listFiles(token, pid);
+}
+/* run once from the Apps Script editor to grant Drive permission */
+function SETUP_DRIVE() { Logger.log('Drive folder: ' + driveRoot_().getUrl()); }
+
 /* ---------- saving ---------- */
 function saveProject(token, p, loadedAt) {
   var user = me_(token);
@@ -316,6 +487,8 @@ function saveProject(token, p, loadedAt) {
       throw new Error('You do not have access to this project');
     }
     if (user.role === 'admin') { ['name','client','scope','start','finish','status','note'].forEach(function (k) { cur[k] = p[k] || ''; }); if (p.photo !== undefined) { var ph = String(p.photo || ''); if (ph && (!/^data:image\/(jpeg|png|webp);base64,[A-Za-z0-9+\/=]+$/.test(ph) || ph.length > 48000)) throw new Error('Project photo is too large – please choose a smaller image'); cur.photo = ph; } cur.weekly = Array.isArray(p.weekly) ? p.weekly.filter(function (w) { return w && /^\d{4}-\d{2}-\d{2}$/.test(String(w.week || '')); }).slice(-260).map(function (w) { var n = function (v) { v = Number(v); return isFinite(v) ? Math.max(0, Math.min(100, Math.round(v * 10) / 10)) : null; }; return { week: String(w.week), plan: n(w.plan), actual: n(w.actual), note: String(w.note || '').slice(0, 300) }; }) : (cur.weekly || []); cur.links = Array.isArray(p.links) ? p.links.filter(function (l) { return l && /^https?:\/\//i.test(String(l.url || '')); }).slice(0, 20).map(function (l) { return { label: String(l.label || 'Link').slice(0, 60), url: String(l.url).slice(0, 2000) }; }) : (cur.links || []); }
+    if (user.role === 'admin' && p.finance !== undefined) cur.finance = finance_(p.finance);
+    if (p.pr !== undefined) cur.pr = pr_(p.pr, user);
     write_('Projects', projects);
     Object.keys(KIDS).forEach(function (k) {
       var all = read_(KIDS[k]);
@@ -412,14 +585,15 @@ function resetPassword(token, userId, pw) {
   return lock_(function () {
     var users = read_('Users'), u = users.filter(function (x) { return x.id === userId; })[0];
     if (!u) throw new Error('User not found');
-    u.salt = uid_() + uid_(); u.hash = hash_(pw, u.salt); write_('Users', users); return true;
+    u.salt = uid_() + uid_(); u.hash = hash_(pw, u.salt); write_('Users', users); revokeSessions_(u.id); return true;
   });
 }
 function changeMyPassword(token, pw) {
   var me = me_(token); checkPw_(pw);
   return lock_(function () {
     var users = read_('Users'), u = users.filter(function (x) { return x.id === me.id; })[0];
-    u.salt = uid_() + uid_(); u.hash = hash_(pw, u.salt); write_('Users', users); return true;
+    u.salt = uid_() + uid_(); u.hash = hash_(pw, u.salt); write_('Users', users); revokeSessions_(u.id);
+    return { token: newSession_(u) };
   });
 }
 /* ---------- my profile (name + photo) ---------- */
@@ -463,8 +637,8 @@ function RESET_ADMIN_PASSWORD() {
     var users = read_('Users'), admins = users.filter(function (x) { return x.role === 'admin'; });
     if (!admins.length) { Logger.log('No admin account found – open the web app to run First-time Setup.'); return; }
     var a = admins[0]; a.salt = uid_() + uid_(); a.hash = hash_(NEW_PASSWORD, a.salt); a.status = 'active';
-    write_('Users', users);
-    CacheService.getScriptCache().remove('fail_' + a.u.toLowerCase());
+    write_('Users', users); revokeSessions_(a.id);
+    CacheService.getScriptCache().remove('fail_' + a.u.toLowerCase()); CacheService.getScriptCache().remove('fail_all');
     Logger.log('Password reset for username: "' + a.u + '"  (name: ' + a.name + ')');
     Logger.log('All usernames: ' + users.map(function (x) { return x.u + ' [' + x.role + ']'; }).join(', '));
     Logger.log('Database: ' + db_().getUrl());
