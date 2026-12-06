@@ -1033,7 +1033,7 @@ body,.sky{background:#F6F6F4!important}
 
 .epph{margin:4px 0 10px}.eplbl{display:block;font-size:12.5px;color:#475467;margin-bottom:4px}.phprev.sm{aspect-ratio:760/300;max-height:150px}
 
-.auth2:after{content:"build 06-12-2026 zg";position:fixed;right:10px;bottom:6px;font-size:10.5px;color:rgba(0,0,0,.45);z-index:5}
+.auth2:after{content:"build 06-12-2026 zh";position:fixed;right:10px;bottom:6px;font-size:10.5px;color:rgba(0,0,0,.45);z-index:5}
 
 /* clean bg, no smear */
 .auth2{background:url(data:,) 70% bottom/cover no-repeat fixed,#CFE3F5!important}
@@ -2923,7 +2923,7 @@ let HUBVIEW=hubLS('hub-view')||'lg';
 const HUBDEF={title:'App Hub',subtitle:'Project & Engineering Tools',logo:'',cats:[],apps:[]};
 const HUBCOL=['#1E7A32','#2E9A2E','#4E9A1F','#8FA316','#1FA39A','#1C7FC2','#2340C8','#7A2FC2','#9B2FB5','#B8441C','#C2571A','#111111'];
 const hubLocal=v=>{try{if(v===undefined)return JSON.parse(localStorage.getItem('pd-hub-local')||'null');localStorage.setItem('pd-hub-local',JSON.stringify(v))}catch(e){return null}};
-async function loadHub(){try{const r=await api('getHub',tok());HUB=r&&Array.isArray(r.apps)?r:(hubLocal()||JSON.parse(JSON.stringify(HUBDEF)))}catch(e){HUB=hubLocal()||HUB||JSON.parse(JSON.stringify(HUBDEF));HUB._err=e.message}if(location.hash==='#hub')render()}
+async function loadHub(){try{const r=await api('getHub',tok());const loc=hubLocal();if(r&&Array.isArray(r.apps)){HUB=r}else if(loc&&Array.isArray(loc.apps)&&loc.apps.length){HUB=loc;delete HUB._err;if(isAdmin())setTimeout(()=>saveHub(),300)}else HUB=JSON.parse(JSON.stringify(HUBDEF))}catch(e){HUB=hubLocal()||HUB||JSON.parse(JSON.stringify(HUBDEF));HUB._err=e.message;api('version').then(v=>{HUB._ver=v;render()}).catch(()=>{HUB._ver='old';render()})}if(location.hash==='#hub')render()}
 async function saveHub(){const d={title:HUB.title,subtitle:HUB.subtitle,logo:HUB.logo||'',hero:HUB.hero||'',cats:HUB.cats,apps:HUB.apps};try{const r=await api('saveHub',tok(),JSON.parse(JSON.stringify(d)));HUB=r;hubLocal(r);toast2(T('บันทึกแล้ว','Saved'))}catch(e){const L=JSON.parse(JSON.stringify(d));L._err=e.message;HUB=L;hubLocal(d);toast2(T('บันทึกในเครื่องนี้แล้ว (อัปเดต Code.gs เพื่อให้ทุกเครื่องเห็น)','Saved on this device (update Code.gs to sync)'))}render()}
 const hubHost=u=>{try{return new URL(u).host.replace(/^www\./,'')}catch(e){return u}};
 function shrinkIcon(file,S){S=S||128;return new Promise((res,rej)=>{const fr=new FileReader();fr.onerror=()=>rej(new Error(T('อ่านไฟล์ไม่ได้','Cannot read file')));fr.onload=()=>{const im=new Image();im.onerror=()=>rej(new Error(T('ไม่ใช่ไฟล์รูป','Not an image')));im.onload=()=>{
@@ -3022,7 +3022,7 @@ function hubView(){
       meAv('hbav'),
       tbtn('hbout',T('ออก','Sign out'),'M10 4H5v16h5v-2H7V6h3zm5.6 3.4L14.2 8.8 16.4 11H9v2h7.4l-2.2 2.2 1.4 1.4L20.2 12z',logout,T('ออกจากระบบ','Sign out'))),
     h('main',{class:'hbwrap'},
-      HUB._err?h('p',{class:'err'},T('ยังไม่ได้อัปเดต Code.gs — แอปที่เพิ่มจะบันทึกไว้ในเครื่องนี้ก่อน','Code.gs not updated — apps are saved on this device for now')):null,
+      HUB._err?h('p',{class:'err'},T('⚠ Code.gs บนเซิร์ฟเวอร์ยังเป็นเวอร์ชันเก่า','⚠ The server Code.gs is an old version')+' ('+(HUB._ver?'server: '+HUB._ver:'…')+', need ≥ 2026-12-06) — '+T('แอปที่เพิ่มถูกเก็บไว้แค่ในเครื่องนี้ จะซิงก์ขึ้นเซิร์ฟเวอร์ให้อัตโนมัติเมื่ออัปเดตแล้ว','apps are kept on this device only and will sync automatically once updated')):null,
       h('div',{class:'hban'},slideshow(null,4),h('div',{class:'hbant'},h('b',null,HUB.title||'App Hub'),h('small',null,HUB.subtitle||'Project & Engineering Tools'))),
       adm?h('div',{class:'hbquota'},T('ใช้งาน ','Used ')+HUB.apps.length+'/'+HUBMAXA+T(' แอป  |  ',' apps  |  ')+HUB.cats.length+'/'+HUBMAXC+T(' หมวด',' categories')):null,
       h('div',{class:'hbbar'},h('div',{class:'hbtabs'},tab('all',T('ทั้งหมด','All'),'M3 3h8v8H3zM13 3h8v8h-8zM3 13h8v8H3zM13 13h8v8h-8z'),HUB.cats.map(c=>tab(c,c))),hubViewSeg()),
