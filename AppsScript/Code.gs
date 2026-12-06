@@ -35,7 +35,7 @@ function doGet() {
 }
 
 /* ---------- JSON API (for the Vercel front end) ---------- */
-var API_VERSION = '2026-12-06c';
+var API_VERSION = '2026-12-06d';
 function version() { return API_VERSION; }
 var API_ = { version: 1, bootstrap: 1, setupAdmin: 1, login: 1, signup: 1, logout: 1, ping: 1, getState: 1, saveProject: 1, deleteProject: 1, saveTeam: 1, removeTeamMember: 1, adminCreateUser: 1, approveRequest: 1, rejectRequest: 1, setUserTitle: 1, setUserAccess: 1, resetPassword: 1, changeMyPassword: 1, deleteUser: 1, updateMyProfile: 1, getHub: 1, saveHub: 1 };
 function doPost(e) {
@@ -288,7 +288,7 @@ function saveHub(token, o) {
     return { id: str(a.id, 24) || Utilities.getUuid().slice(0, 8), name: str(a.name, 60), url: url, cat: str(a.cat, 40),
       color: /^#[0-9a-f]{6}$/i.test(a.color || '') ? a.color : '', desc: str(a.desc, 120), icon: hubImg_(a.icon, 40000) };
   }).filter(function (a) { return a.name; });
-  var data = { title: str(o.title, 40) || 'App Hub', subtitle: str(o.subtitle, 80), logo: hubImg_(o.logo, 40000),
+  var data = { title: str(o.title, 40) || 'App Hub', subtitle: str(o.subtitle, 80), logo: hubImg_(o.logo, 40000), hero: hubImg_(o.hero, 420000),
     cats: cats, apps: apps, updated: new Date().toISOString(), by: u.name || u.u };
   var json = JSON.stringify(data), CH = 40000, parts = [];
   for (var i = 0; i < json.length; i += CH) parts.push(['~' + json.slice(i, i + CH)]);
